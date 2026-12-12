@@ -1,0 +1,8 @@
+{
+  "key.antykostka.restore": "Restore hotbar",
+  "key.antykostka.save": "Save hotbar layout",
+  "category.antykostka": "Antykostka",
+  "message.antykostka.restored": "Hotbar restored!",
+  "message.antykostka.saved": "Hotbar layout saved.",
+  "message.antykostka.nosnapshot": "No saved hotbar layout."
+}

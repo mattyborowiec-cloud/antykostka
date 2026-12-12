@@ -1,0 +1,8 @@
+{
+  "key.antykostka.restore": "Przywroc pasek",
+  "key.antykostka.save": "Zapisz uklad paska",
+  "category.antykostka": "Antykostka",
+  "message.antykostka.restored": "Pasek przywrocony!",
+  "message.antykostka.saved": "Uklad paska zapisany.",
+  "message.antykostka.nosnapshot": "Brak zapisanego ukladu paska."
+}
