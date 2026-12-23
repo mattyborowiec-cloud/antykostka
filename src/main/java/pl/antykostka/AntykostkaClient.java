@@ -16,19 +16,22 @@ import org.lwjgl.glfw.GLFW;
 /**
  * Antykostka - przywraca TYLKO podstawowy pasek (hotbar, 9 slotow). Bez otwierania ekwipunku.
  *
- * K - przywroc pasek, J - zapisz uklad paska recznie.
+ * K - przywroc pasek
+ * J - zapisz aktualny uklad paska recznie
  *
- * Uklad paska jest zapamietywany na biezaco. Gdy pasek nagle sie "przetasuje"
- * (te same przedmioty, inna kolejnosc, bez Twojego udzialu), mod przestaje aktualizowac
- * zapis i czeka, az nacisniesz K.
- *
- * Przywracanie: jedna zamiana, przerwa, sprawdzenie czy serwer ja przyjal, nastepna zamiana.
- * Jesli serwer (antycheat) odrzuca zamiany, mod mowi o tym na pasku akcji.
+ * Jak to dziala:
+ *  - Mod trzyma "dobry" uklad paska. Aktualizuje go dopiero, gdy pasek jest niezmieniony
+ *    przez ~1 sekunde (przejsciowe stany podczas mieszania sie nie licza).
+ *  - Jesli po takiej chwili spokoju pasek ma TE SAME przedmioty co dobry uklad, ale w innej
+ *    kolejnosci, to uznajemy to za pomieszanie: dobry uklad zostaje, a na pasku akcji pojawia
+ *    sie napis "Pasek pomieszany! Nacisnij K".
+ *  - K przywraca dobry uklad: jedna zamiana, przerwa, sprawdzenie czy serwer ja przyjal.
  */
 public class AntykostkaClient implements ClientModInitializer {
 
+    private static final int STABLE_TICKS = 20;  // ~1 s spokoju
     private static final int MAX_STEPS = 12;
-    private static final int STEP_DELAY = 5; // ticki miedzy zamianami (~0,25 s)
+    private static final int STEP_DELAY = 5;     // ticki miedzy zamianami
 
     private static KeyBinding restoreKey;
     private static KeyBinding saveKey;
@@ -36,7 +39,9 @@ public class AntykostkaClient implements ClientModInitializer {
     private static final ItemStack[] snapshot = new ItemStack[9];
     private static boolean hasSnapshot = false;
     private static boolean scrambled = false;
-    private static ItemStack[] prev = null;
+
+    private static ItemStack[] last = null;
+    private static int stable = 0;
 
     private static boolean active = false;
     private static boolean waiting = false;
@@ -57,19 +62,24 @@ public class AntykostkaClient implements ClientModInitializer {
             scrambled = false;
             active = false;
             waiting = false;
-            prev = null;
+            last = null;
+            stable = 0;
         });
 
         ClientTickEvents.END_CLIENT_TICK.register(client -> {
             PlayerEntity player = client.player;
             if (player == null) return;
 
+            ItemStack[] cur = hotbar(player);
+
             if (active) {
                 tickRestore(client, player);
+                last = cur;
+                stable = 0;
             } else {
-                detect(client, player);
+                track(client, player, cur);
+                last = cur;
             }
-            prev = hotbar(player);
 
             while (saveKey.wasPressed()) {
                 copyInto(snapshot, hotbar(player));
@@ -102,13 +112,14 @@ public class AntykostkaClient implements ClientModInitializer {
         return true;
     }
 
+    /** Ten sam typ przedmiotu i ta sama nazwa (liczba sztuk nie ma znaczenia). */
     private static boolean same(ItemStack a, ItemStack b) {
         return !a.isEmpty() && !b.isEmpty()
                 && a.getItem() == b.getItem()
                 && a.getName().getString().equals(b.getName().getString());
     }
 
-    /** Czy cur to tylko przestawiona kolejnosc przedmiotow z prev (te same przedmioty)? */
+    /** Czy b to te same przedmioty co a, tylko w innej kolejnosci? */
     private static boolean isPermutation(ItemStack[] a, ItemStack[] b) {
         boolean[] used = new boolean[9];
         int na = 0, nb = 0;
@@ -134,29 +145,40 @@ public class AntykostkaClient implements ClientModInitializer {
 
     // ---------- sledzenie ukladu paska ----------
 
-    private static void detect(MinecraftClient client, PlayerEntity player) {
-        ItemStack[] cur = hotbar(player);
-        if (prev == null) {
-            if (!hasSnapshot) {
-                copyInto(snapshot, cur);
-                hasSnapshot = true;
-            }
-            return;
-        }
-        if (allEqual(prev, cur)) return;
-
+    private static void track(MinecraftClient client, PlayerEntity player, ItemStack[] cur) {
+        // Gdy sam grzebiesz w ekwipunku, to jest Twoj uklad.
         if (client.currentScreen != null) {
-            // Zmiana w czasie, gdy sam grzebiesz w ekwipunku - to Twoj uklad.
             copyInto(snapshot, cur);
             hasSnapshot = true;
             scrambled = false;
-        } else if (isPermutation(prev, cur)) {
-            // Te same przedmioty, inna kolejnosc, bez Twojego udzialu = pomieszanie.
-            scrambled = true;
-        } else if (!scrambled) {
-            // Zwykla zmiana (podniesiony/zuzyty przedmiot) - aktualizuj zapis.
+            stable = 0;
+            return;
+        }
+
+        if (last == null || !allEqual(last, cur)) {
+            stable = 0;
+            return;
+        }
+        stable++;
+        if (stable != STABLE_TICKS) return; // decyzja zapada raz, po chwili spokoju
+
+        if (!hasSnapshot) {
             copyInto(snapshot, cur);
             hasSnapshot = true;
+            return;
+        }
+        if (allEqual(snapshot, cur)) {
+            scrambled = false;
+            return;
+        }
+        if (isPermutation(snapshot, cur)) {
+            if (!scrambled) {
+                scrambled = true;
+                player.sendMessage(Text.literal("Pasek pomieszany! Nacisnij K."), true);
+            }
+        } else if (!scrambled) {
+            // Zwykla zmiana (podniesiony/zuzyty/nowy przedmiot) - aktualizuj zapis.
+            copyInto(snapshot, cur);
         }
     }
 
@@ -216,7 +238,7 @@ public class AntykostkaClient implements ClientModInitializer {
             return;
         }
 
-        // Sprawdz, czy poprzednia zamiana zostala przyjeta przez serwer.
+        // Czy poprzednia zamiana zostala przyjeta przez serwer?
         if (waiting) {
             waiting = false;
             if (before != null && allEqual(before, hotbar(player))) {
@@ -238,8 +260,8 @@ public class AntykostkaClient implements ClientModInitializer {
         }
 
         before = hotbar(player);
-        // Slot hotbaru j = slot 36 + j w ekwipunku gracza;
-        // SWAP z przyciskiem i zamienia go z hotbarem nr i. Ekwipunek NIE jest otwierany.
+        // Slot hotbaru j = slot 36 + j w ekwipunku gracza; SWAP z przyciskiem i zamienia go
+        // z hotbarem nr i. Ekwipunek NIE jest otwierany.
         client.interactionManager.clickSlot(
                 player.playerScreenHandler.syncId, 36 + swap[0], swap[1], SlotActionType.SWAP, player);
         steps++;
