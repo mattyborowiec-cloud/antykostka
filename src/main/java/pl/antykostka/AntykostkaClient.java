@@ -29,7 +29,7 @@ import org.lwjgl.glfw.GLFW;
 public class AntykostkaClient implements ClientModInitializer {
 
     private static final int MAX_STEPS = 14;
-    private static final int STEP_DELAY = 4; // ticki miedzy zamianami
+    private static final int STEP_DELAY = 1; // ticki miedzy zamianami (1 = bardzo szybko)
 
     private static KeyBinding restoreKey;
     private static KeyBinding saveKey;
