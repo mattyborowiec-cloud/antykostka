@@ -15,19 +15,16 @@ import net.minecraft.screen.slot.SlotActionType;
 import net.minecraft.text.Text;
 import org.lwjgl.glfw.GLFW;
 
-import java.util.ArrayDeque;
-import java.util.ArrayList;
-import java.util.List;
-
 /**
- * Antykostka - po "pomieszaniu" paska jeden klawisz przywraca zapamietany uklad hotbara.
- *
- * Wersja serwerowa: mod na chwile otwiera ekwipunek (jak zwykly gracz), robi zamiany
- * pojedynczo z przerwa miedzy nimi i zamyka ekwipunek.
- *
+ * Antykostka - przywraca TYLKO podstawowy pasek (hotbar, 9 slotow).
  * K - przywroc pasek, J - zapisz uklad paska.
+ *
+ * Dziala krok po kroku: jedna zamiana, chwila przerwy, ponowne sprawdzenie paska,
+ * kolejna zamiana. Dzieki temu nic sie nie psuje, gdy serwer sie spozni albo odrzuci ruch.
  */
 public class AntykostkaClient implements ClientModInitializer {
+
+    private static final int MAX_STEPS = 12;
 
     private static KeyBinding restoreKey;
     private static KeyBinding saveKey;
@@ -35,12 +32,11 @@ public class AntykostkaClient implements ClientModInitializer {
     private static final ItemStack[] snapshot = new ItemStack[9];
     private static boolean hasSnapshot = false;
 
-    // kolejka zamian: {slot zrodlowy w hotbarze, numer docelowego hotbara}
-    private static final ArrayDeque<int[]> queue = new ArrayDeque<>();
-    private static int totalSwaps = 0;
+    private static boolean active = false;
+    private static boolean openedByMod = false;
+    private static int steps = 0;
     private static int cooldown = 0;
     private static int closeDelay = 0;
-    private static boolean openedByMod = false;
 
     @Override
     public void onInitializeClient() {
@@ -51,7 +47,7 @@ public class AntykostkaClient implements ClientModInitializer {
 
         ClientPlayConnectionEvents.JOIN.register((handler, sender, client) -> {
             hasSnapshot = false;
-            queue.clear();
+            active = false;
             openedByMod = false;
         });
 
@@ -59,34 +55,21 @@ public class AntykostkaClient implements ClientModInitializer {
         ScreenEvents.AFTER_INIT.register((client, screen, w, h) -> {
             if (screen instanceof InventoryScreen) {
                 ScreenEvents.remove(screen).register(s -> {
-                    if (queue.isEmpty()) saveSnapshot(client);
+                    if (!active) saveSnapshot(client);
                 });
             }
         });
 
         ClientTickEvents.END_CLIENT_TICK.register(client -> {
-            if (client.player == null) return;
+            PlayerEntity player = client.player;
+            if (player == null) return;
 
-            // Pierwszy zapis chwile po wejsciu do swiata.
-            if (!hasSnapshot && client.player.age > 40) {
+            if (!hasSnapshot && player.age > 40) {
                 saveSnapshot(client);
             }
 
-            // Wykonywanie zamian z kolejki, jedna na jakis czas.
-            if (!queue.isEmpty()) {
-                if (cooldown > 0) {
-                    cooldown--;
-                } else if (client.interactionManager != null) {
-                    int[] s = queue.poll();
-                    client.interactionManager.clickSlot(
-                            client.player.playerScreenHandler.syncId,
-                            36 + s[0], s[1], SlotActionType.SWAP, client.player);
-                    cooldown = 2;
-                    if (queue.isEmpty()) {
-                        closeDelay = 4;
-                        client.player.sendMessage(Text.literal("Pasek przywrocony! (zamian: " + totalSwaps + ")"), true);
-                    }
-                }
+            if (active) {
+                tickRestore(client, player);
             } else if (closeDelay > 0) {
                 closeDelay--;
                 if (closeDelay == 0 && openedByMod) {
@@ -99,10 +82,10 @@ public class AntykostkaClient implements ClientModInitializer {
 
             while (saveKey.wasPressed()) {
                 saveSnapshot(client);
-                client.player.sendMessage(Text.literal("Uklad paska zapisany."), true);
+                player.sendMessage(Text.literal("Uklad paska zapisany."), true);
             }
             while (restoreKey.wasPressed()) {
-                startRestore(client);
+                startRestore(client, player);
             }
         });
     }
@@ -115,29 +98,39 @@ public class AntykostkaClient implements ClientModInitializer {
         hasSnapshot = true;
     }
 
-    private static boolean strict(ItemStack a, ItemStack b) {
+    private static boolean same(ItemStack a, ItemStack b) {
         return !a.isEmpty() && !b.isEmpty()
                 && a.getItem() == b.getItem()
                 && a.getName().getString().equals(b.getName().getString());
     }
 
-    private static boolean loose(ItemStack a, ItemStack b) {
-        return !a.isEmpty() && !b.isEmpty() && a.getItem() == b.getItem();
+    /** Zwraca nastepna zamiane {slot_zrodlowy, slot_docelowy} albo null, gdy nic do zrobienia. */
+    private static int[] nextSwap(PlayerEntity player) {
+        ItemStack[] cur = new ItemStack[9];
+        boolean[] fixed = new boolean[9];
+        for (int i = 0; i < 9; i++) {
+            cur[i] = player.getInventory().getStack(i);
+            fixed[i] = same(cur[i], snapshot[i]);
+        }
+        for (int i = 0; i < 9; i++) {
+            if (fixed[i] || snapshot[i].isEmpty()) continue;
+            for (int j = 0; j < 9; j++) {
+                if (j == i || fixed[j]) continue;
+                if (same(cur[j], snapshot[i])) return new int[]{j, i};
+            }
+        }
+        return null;
     }
 
-    private static void startRestore(MinecraftClient client) {
-        PlayerEntity player = client.player;
-        if (player == null || client.interactionManager == null) return;
-        if (!queue.isEmpty()) return;
-
+    private static void startRestore(MinecraftClient client, PlayerEntity player) {
+        if (active || client.interactionManager == null) return;
         if (!hasSnapshot) {
             player.sendMessage(Text.literal("Brak zapisanego ukladu paska."), true);
             return;
         }
         if (client.currentScreen != null && !(client.currentScreen instanceof InventoryScreen)) return;
 
-        List<int[]> plan = buildPlan(player);
-        if (plan.isEmpty()) {
+        if (nextSwap(player) == null) {
             player.sendMessage(Text.literal("Pasek juz jest w dobrej kolejnosci."), true);
             return;
         }
@@ -146,52 +139,29 @@ public class AntykostkaClient implements ClientModInitializer {
             client.setScreen(new InventoryScreen(player));
             openedByMod = true;
         }
-        queue.addAll(plan);
-        totalSwaps = plan.size();
-        cooldown = 2; // chwila na "otwarcie" ekwipunku
+        active = true;
+        steps = 0;
+        cooldown = 3;
     }
 
-    private static List<int[]> buildPlan(PlayerEntity player) {
-        ItemStack[] cur = new ItemStack[9];
-        for (int i = 0; i < 9; i++) cur[i] = player.getInventory().getStack(i).copy();
-
-        boolean[] fixed = new boolean[9];
-        for (int i = 0; i < 9; i++) {
-            if (strict(cur[i], snapshot[i])) fixed[i] = true;
+    private static void tickRestore(MinecraftClient client, PlayerEntity player) {
+        if (cooldown > 0) {
+            cooldown--;
+            return;
         }
-
-        List<int[]> plan = new ArrayList<>();
-
-        // Przebieg 1: dokladne dopasowanie (typ + nazwa).
-        for (int i = 0; i < 9; i++) {
-            if (fixed[i] || snapshot[i].isEmpty()) continue;
-            for (int j = 0; j < 9; j++) {
-                if (j == i || fixed[j]) continue;
-                if (strict(cur[j], snapshot[i])) {
-                    plan.add(new int[]{j, i});
-                    ItemStack t = cur[i]; cur[i] = cur[j]; cur[j] = t;
-                    fixed[i] = true;
-                    break;
-                }
-            }
+        int[] swap = (steps < MAX_STEPS) ? nextSwap(player) : null;
+        if (swap == null || client.interactionManager == null) {
+            active = false;
+            closeDelay = 4;
+            boolean ok = nextSwap(player) == null;
+            player.sendMessage(Text.literal(ok ? "Pasek przywrocony!" : "Nie udalo sie w pelni przywrocic paska."), true);
+            return;
         }
-
-        // Przebieg 2: luzne dopasowanie (sam typ przedmiotu) dla reszty.
-        for (int i = 0; i < 9; i++) {
-            if (!fixed[i] && loose(cur[i], snapshot[i])) fixed[i] = true;
-        }
-        for (int i = 0; i < 9; i++) {
-            if (fixed[i] || snapshot[i].isEmpty()) continue;
-            for (int j = 0; j < 9; j++) {
-                if (j == i || fixed[j]) continue;
-                if (loose(cur[j], snapshot[i])) {
-                    plan.add(new int[]{j, i});
-                    ItemStack t = cur[i]; cur[i] = cur[j]; cur[j] = t;
-                    fixed[i] = true;
-                    break;
-                }
-            }
-        }
-        return plan;
+        // Slot hotbaru j = slot 36 + j w ekranie ekwipunku gracza;
+        // SWAP z przyciskiem i zamienia go z hotbarem nr i.
+        client.interactionManager.clickSlot(
+                player.playerScreenHandler.syncId, 36 + swap[0], swap[1], SlotActionType.SWAP, player);
+        steps++;
+        cooldown = 3;
     }
 }
