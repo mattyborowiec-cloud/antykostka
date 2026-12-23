@@ -5,43 +5,40 @@ import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper;
 import net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents;
 import net.minecraft.client.MinecraftClient;
+import net.minecraft.client.gui.screen.ingame.HandledScreen;
 import net.minecraft.client.option.KeyBinding;
 import net.minecraft.client.util.InputUtil;
 import net.minecraft.entity.player.PlayerEntity;
+import net.minecraft.entity.player.PlayerInventory;
 import net.minecraft.item.ItemStack;
 import net.minecraft.screen.slot.SlotActionType;
 import net.minecraft.text.Text;
 import org.lwjgl.glfw.GLFW;
 
 /**
- * Antykostka - przywraca TYLKO podstawowy pasek (hotbar, 9 slotow). Bez otwierania ekwipunku.
+ * Antykostka (wzorowana na istniejacych modach AntyKostka):
+ *  - Ctrl + I (albo J)  = ZAPISZ uklad paska (hotbaru)   - zrob to, gdy pasek jest ulozony dobrze
+ *  - Ctrl + O (albo K)  = PRZYWROC zapisany uklad paska
  *
- * K - przywroc pasek
- * J - zapisz aktualny uklad paska recznie
- *
- * Jak to dziala:
- *  - Mod trzyma "dobry" uklad paska. Aktualizuje go dopiero, gdy pasek jest niezmieniony
- *    przez ~1 sekunde (przejsciowe stany podczas mieszania sie nie licza).
- *  - Jesli po takiej chwili spokoju pasek ma TE SAME przedmioty co dobry uklad, ale w innej
- *    kolejnosci, to uznajemy to za pomieszanie: dobry uklad zostaje, a na pasku akcji pojawia
- *    sie napis "Pasek pomieszany! Nacisnij K".
- *  - K przywraca dobry uklad: jedna zamiana, przerwa, sprawdzenie czy serwer ja przyjal.
+ * Uklad zapisuje sie TYLKO recznie (nic nie jest zgadywane automatycznie).
+ * Przy przywracaniu przedmioty sa brane z calego ekwipunku (pasek + glowny ekwipunek),
+ * wiec dziala tez, gdy eventowka wymieszala przedmioty miedzy paskiem a plecakiem.
+ * Ekwipunek nie jest otwierany; zamiany sa robione pojedynczo z przerwa.
+ * Dziala tez, gdy masz otwarty swoj ekwipunek (E).
  */
 public class AntykostkaClient implements ClientModInitializer {
 
-    private static final int STABLE_TICKS = 20;  // ~1 s spokoju
-    private static final int MAX_STEPS = 12;
-    private static final int STEP_DELAY = 5;     // ticki miedzy zamianami
+    private static final int MAX_STEPS = 14;
+    private static final int STEP_DELAY = 4; // ticki miedzy zamianami
 
     private static KeyBinding restoreKey;
     private static KeyBinding saveKey;
 
     private static final ItemStack[] snapshot = new ItemStack[9];
     private static boolean hasSnapshot = false;
-    private static boolean scrambled = false;
 
-    private static ItemStack[] last = null;
-    private static int stable = 0;
+    private static boolean ctrlIDown = false;
+    private static boolean ctrlODown = false;
 
     private static boolean active = false;
     private static boolean waiting = false;
@@ -58,160 +55,110 @@ public class AntykostkaClient implements ClientModInitializer {
                 "key.antykostka.save", InputUtil.Type.KEYSYM, GLFW.GLFW_KEY_J, "category.antykostka"));
 
         ClientPlayConnectionEvents.JOIN.register((handler, sender, client) -> {
-            hasSnapshot = false;
-            scrambled = false;
             active = false;
             waiting = false;
-            last = null;
-            stable = 0;
         });
 
         ClientTickEvents.END_CLIENT_TICK.register(client -> {
             PlayerEntity player = client.player;
             if (player == null) return;
 
-            ItemStack[] cur = hotbar(player);
+            if (active) tickRestore(client, player);
 
-            if (active) {
-                tickRestore(client, player);
-                last = cur;
-                stable = 0;
+            boolean doSave = false;
+            boolean doRestore = false;
+
+            while (saveKey.wasPressed()) doSave = true;
+            while (restoreKey.wasPressed()) doRestore = true;
+
+            // Ctrl+I / Ctrl+O - dziala tez z otwartym ekwipunkiem.
+            if (client.currentScreen == null || client.currentScreen instanceof HandledScreen<?>) {
+                long window = client.getWindow().getHandle();
+                boolean ctrl = InputUtil.isKeyPressed(window, GLFW.GLFW_KEY_LEFT_CONTROL)
+                        || InputUtil.isKeyPressed(window, GLFW.GLFW_KEY_RIGHT_CONTROL);
+                boolean i = ctrl && InputUtil.isKeyPressed(window, GLFW.GLFW_KEY_I);
+                boolean o = ctrl && InputUtil.isKeyPressed(window, GLFW.GLFW_KEY_O);
+                if (i && !ctrlIDown) doSave = true;
+                if (o && !ctrlODown) doRestore = true;
+                ctrlIDown = i;
+                ctrlODown = o;
             } else {
-                track(client, player, cur);
-                last = cur;
+                ctrlIDown = false;
+                ctrlODown = false;
             }
 
-            while (saveKey.wasPressed()) {
-                copyInto(snapshot, hotbar(player));
-                hasSnapshot = true;
-                scrambled = false;
-                player.sendMessage(Text.literal("Uklad paska zapisany."), true);
-            }
-            while (restoreKey.wasPressed()) {
-                startRestore(client, player);
-            }
+            if (doSave) save(player);
+            if (doRestore) startRestore(client, player);
         });
     }
 
-    // ---------- pomocnicze ----------
+    // ---------- zapis ----------
 
-    private static ItemStack[] hotbar(PlayerEntity p) {
-        ItemStack[] h = new ItemStack[9];
-        for (int i = 0; i < 9; i++) h[i] = p.getInventory().getStack(i).copy();
-        return h;
-    }
-
-    private static void copyInto(ItemStack[] target, ItemStack[] src) {
-        for (int i = 0; i < 9; i++) target[i] = src[i].copy();
-    }
-
-    private static boolean allEqual(ItemStack[] a, ItemStack[] b) {
+    private static void save(PlayerEntity player) {
+        int count = 0;
         for (int i = 0; i < 9; i++) {
+            snapshot[i] = player.getInventory().getStack(i).copy();
+            if (!snapshot[i].isEmpty()) count++;
+        }
+        hasSnapshot = true;
+        player.sendMessage(Text.literal("Zapisano uklad paska (przedmiotow: " + count + ")."), true);
+    }
+
+    // ---------- dopasowanie ----------
+
+    private static boolean match(ItemStack a, ItemStack b, boolean loose) {
+        if (a.isEmpty() || b.isEmpty()) return false;
+        if (a.getItem() != b.getItem()) return false;
+        return loose || a.getName().getString().equals(b.getName().getString());
+    }
+
+    private static ItemStack[] inventoryCopy(PlayerEntity p) {
+        ItemStack[] r = new ItemStack[36];
+        for (int i = 0; i < 36; i++) r[i] = p.getInventory().getStack(i).copy();
+        return r;
+    }
+
+    private static boolean sameInventory(ItemStack[] a, ItemStack[] b) {
+        for (int i = 0; i < 36; i++) {
             if (!ItemStack.areEqual(a[i], b[i])) return false;
         }
         return true;
     }
 
-    /** Ten sam typ przedmiotu i ta sama nazwa (liczba sztuk nie ma znaczenia). */
-    private static boolean same(ItemStack a, ItemStack b) {
-        return !a.isEmpty() && !b.isEmpty()
-                && a.getItem() == b.getItem()
-                && a.getName().getString().equals(b.getName().getString());
-    }
-
-    /** Czy b to te same przedmioty co a, tylko w innej kolejnosci? */
-    private static boolean isPermutation(ItemStack[] a, ItemStack[] b) {
-        boolean[] used = new boolean[9];
-        int na = 0, nb = 0;
-        for (int i = 0; i < 9; i++) {
-            if (!a[i].isEmpty()) na++;
-            if (!b[i].isEmpty()) nb++;
-        }
-        if (na != nb) return false;
-        for (int i = 0; i < 9; i++) {
-            if (a[i].isEmpty()) continue;
-            boolean found = false;
-            for (int j = 0; j < 9; j++) {
-                if (!used[j] && same(a[i], b[j])) {
-                    used[j] = true;
-                    found = true;
-                    break;
-                }
-            }
-            if (!found) return false;
-        }
-        return true;
-    }
-
-    // ---------- sledzenie ukladu paska ----------
-
-    private static void track(MinecraftClient client, PlayerEntity player, ItemStack[] cur) {
-        // Gdy sam grzebiesz w ekwipunku, to jest Twoj uklad.
-        if (client.currentScreen != null) {
-            copyInto(snapshot, cur);
-            hasSnapshot = true;
-            scrambled = false;
-            stable = 0;
-            return;
-        }
-
-        if (last == null || !allEqual(last, cur)) {
-            stable = 0;
-            return;
-        }
-        stable++;
-        if (stable != STABLE_TICKS) return; // decyzja zapada raz, po chwili spokoju
-
-        if (!hasSnapshot) {
-            copyInto(snapshot, cur);
-            hasSnapshot = true;
-            return;
-        }
-        if (allEqual(snapshot, cur)) {
-            scrambled = false;
-            return;
-        }
-        if (isPermutation(snapshot, cur)) {
-            if (!scrambled) {
-                scrambled = true;
-                player.sendMessage(Text.literal("Pasek pomieszany! Nacisnij K."), true);
-            }
-        } else if (!scrambled) {
-            // Zwykla zmiana (podniesiony/zuzyty/nowy przedmiot) - aktualizuj zapis.
-            copyInto(snapshot, cur);
-        }
-    }
-
-    // ---------- przywracanie ----------
-
-    /** Nastepna zamiana {slot_zrodlowy, slot_docelowy} albo null, gdy nic do zrobienia. */
+    /**
+     * Nastepna zamiana {zrodlo 0..35, cel hotbar 0..8} albo null, gdy wszystko na miejscu.
+     * Zrodlem moze byc dowolny slot ekwipunku (0-8 pasek, 9-35 plecak).
+     */
     private static int[] nextSwap(PlayerEntity player) {
-        ItemStack[] cur = new ItemStack[9];
-        boolean[] fixed = new boolean[9];
-        for (int i = 0; i < 9; i++) {
-            cur[i] = player.getInventory().getStack(i);
-            fixed[i] = same(cur[i], snapshot[i]);
-        }
-        for (int i = 0; i < 9; i++) {
-            if (fixed[i] || snapshot[i].isEmpty()) continue;
-            for (int j = 0; j < 9; j++) {
-                if (j == i || fixed[j]) continue;
-                if (same(cur[j], snapshot[i])) return new int[]{j, i};
+        PlayerInventory inv = player.getInventory();
+        for (int pass = 0; pass < 2; pass++) {
+            boolean loose = (pass == 1);
+            for (int i = 0; i < 9; i++) {
+                if (snapshot[i].isEmpty()) continue;
+                if (match(inv.getStack(i), snapshot[i], loose)) continue; // juz na miejscu
+                for (int src = 0; src < 36; src++) {
+                    if (src == i) continue;
+                    // nie zabieraj przedmiotu z paska, ktory sam jest na swoim miejscu
+                    if (src < 9 && !snapshot[src].isEmpty()
+                            && match(inv.getStack(src), snapshot[src], loose)) continue;
+                    if (match(inv.getStack(src), snapshot[i], loose)) return new int[]{src, i};
+                }
             }
         }
         return null;
     }
 
+    // ---------- przywracanie ----------
+
     private static void startRestore(MinecraftClient client, PlayerEntity player) {
         if (active || client.interactionManager == null) return;
         if (!hasSnapshot) {
-            player.sendMessage(Text.literal("Brak zapisanego ukladu paska."), true);
+            player.sendMessage(Text.literal("Najpierw zapisz uklad: Ctrl+I (albo J), gdy pasek jest dobrze ulozony."), true);
             return;
         }
-        if (client.currentScreen != null) return;
+        if (player.currentScreenHandler != player.playerScreenHandler) return; // otwarta skrzynia itp.
         if (nextSwap(player) == null) {
-            scrambled = false;
-            player.sendMessage(Text.literal("Pasek juz jest w dobrej kolejnosci."), true);
+            player.sendMessage(Text.literal("Pasek juz jest zgodny z zapisanym ukladem."), true);
             return;
         }
         active = true;
@@ -221,10 +168,9 @@ public class AntykostkaClient implements ClientModInitializer {
         cooldown = 0;
     }
 
-    private static void finish(PlayerEntity player, String message, boolean ok) {
+    private static void finish(PlayerEntity player, String message) {
         active = false;
         waiting = false;
-        if (ok) scrambled = false;
         player.sendMessage(Text.literal(message), true);
     }
 
@@ -233,7 +179,7 @@ public class AntykostkaClient implements ClientModInitializer {
             cooldown--;
             return;
         }
-        if (client.interactionManager == null) {
+        if (client.interactionManager == null || player.currentScreenHandler != player.playerScreenHandler) {
             active = false;
             return;
         }
@@ -241,10 +187,10 @@ public class AntykostkaClient implements ClientModInitializer {
         // Czy poprzednia zamiana zostala przyjeta przez serwer?
         if (waiting) {
             waiting = false;
-            if (before != null && allEqual(before, hotbar(player))) {
+            if (before != null && sameInventory(before, inventoryCopy(player))) {
                 rejected++;
                 if (rejected >= 2) {
-                    finish(player, "Serwer odrzuca zamiane slotow - nie da sie przywrocic paska.", false);
+                    finish(player, "Serwer odrzuca zamiane slotow - nie da sie przywrocic paska.");
                     return;
                 }
             } else {
@@ -255,15 +201,15 @@ public class AntykostkaClient implements ClientModInitializer {
         int[] swap = (steps < MAX_STEPS) ? nextSwap(player) : null;
         if (swap == null) {
             boolean ok = nextSwap(player) == null;
-            finish(player, ok ? "Pasek przywrocony!" : "Nie udalo sie w pelni przywrocic paska.", ok);
+            finish(player, ok ? "Pasek przywrocony!" : "Nie udalo sie w pelni przywrocic paska.");
             return;
         }
 
-        before = hotbar(player);
-        // Slot hotbaru j = slot 36 + j w ekwipunku gracza; SWAP z przyciskiem i zamienia go
-        // z hotbarem nr i. Ekwipunek NIE jest otwierany.
+        before = inventoryCopy(player);
+        // Numeracja slotow w ekwipunku gracza: plecak 9-35 = indeks, pasek 36-44 = 36 + indeks.
+        int slotId = swap[0] < 9 ? 36 + swap[0] : swap[0];
         client.interactionManager.clickSlot(
-                player.playerScreenHandler.syncId, 36 + swap[0], swap[1], SlotActionType.SWAP, player);
+                player.playerScreenHandler.syncId, slotId, swap[1], SlotActionType.SWAP, player);
         steps++;
         waiting = true;
         cooldown = STEP_DELAY;
